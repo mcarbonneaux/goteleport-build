@@ -1,6 +1,13 @@
-# Image Teleport "distroless", calquée sur build.assets/charts/Dockerfile-distroless
-# du dépôt upstream, mais alimentée par les archives binaires produites par
-# notre pipeline (dist/linux-<arch>/teleport-*-bin.tar.gz) au lieu d'un .deb.
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Images "distroless" Teleport et tbot, calquées sur
+# build.assets/charts/Dockerfile-distroless et Dockerfile-tbot-distroless du
+# dépôt upstream, mais alimentées par les archives binaires produites par notre
+# pipeline (dist/linux-<arch>/teleport-*-bin.tar.gz) au lieu d'un .deb.
+#
+# Cibles :
+#   --target tbot      -> image tbot (Machine ID)
+#   (par défaut)       -> image teleport
 #
 # Build multi-arch sans émulation : les étapes de préparation tournent sur la
 # plateforme du runner ($BUILDPLATFORM), seule l'image finale est par arch.
@@ -24,7 +31,7 @@ RUN set -eux; \
     done
 
 # --- Binaires Teleport ------------------------------------------------------
-FROM --platform=$BUILDPLATFORM debian:13 AS teleport
+FROM --platform=$BUILDPLATFORM debian:13 AS binaries
 ARG TARGETARCH
 COPY dist/linux-${TARGETARCH}/ /tmp/dist/
 RUN set -eux; \
@@ -36,9 +43,15 @@ RUN set -eux; \
     done; \
     test -x /opt/staging/usr/local/bin/teleport
 
-# --- Image finale -----------------------------------------------------------
-FROM ${BASE_IMAGE}
-COPY --from=teleport /opt/staging /
+# --- Image tbot -------------------------------------------------------------
+FROM ${BASE_IMAGE} AS tbot
+COPY --from=binaries /opt/staging/usr/local/bin/tbot /opt/staging/usr/local/bin/fdpass-teleport /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/tbot"]
+CMD ["start"]
+
+# --- Image teleport (cible par défaut, doit rester la dernière) --------------
+FROM ${BASE_IMAGE} AS teleport
+COPY --from=binaries /opt/staging /
 COPY --from=staging /opt/staging/root /
 COPY --from=staging /opt/staging/status /var/lib/dpkg/status.d
 ENV TELEPORT_TOOLS_VERSION=off

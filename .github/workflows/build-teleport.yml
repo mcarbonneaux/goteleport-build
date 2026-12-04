@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
 # Build de Teleport (édition communautaire) depuis les sources upstream.
 #
 # Déclenchement :
@@ -5,11 +7,12 @@
 #     le tag du même nom de gravitational/teleport ;
 #   - manuel (workflow_dispatch) avec le tag upstream en paramètre.
 #
-# Produit :
+# Produit (sous licence AGPLv3, cf. LICENSE) :
 #   - les archives binaires Linux amd64 / arm64 (teleport, tctl, tsh, tbot,
 #     fdpass-teleport, teleport-update) via les cibles officielles
 #     `make -C build.assets release-<arch>` (buildbox CentOS 7 => glibc large) ;
-#   - une image Docker multi-arch distroless poussée sur GHCR ;
+#   - l'archive du client Windows (tsh.exe, tctl.exe, tbot.exe) ;
+#   - les images Docker multi-arch teleport, tbot et teleport-operator sur GHCR ;
 #   - une GitHub Release avec les archives et les sommes SHA-256 (sur tag).
 
 name: Build Teleport
@@ -25,7 +28,7 @@ on:
         required: true
         type: string
       push_image:
-        description: "Pousser l'image Docker sur GHCR"
+        description: "Pousser les images Docker sur GHCR"
         required: true
         type: boolean
         default: true
@@ -48,12 +51,15 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
-      image: ${{ steps.meta.outputs.image }}
+      registry: ${{ steps.meta.outputs.registry }}
+      push: ${{ steps.meta.outputs.push }}
     steps:
       - name: Déterminer le tag à construire
         id: meta
         env:
           INPUT_TAG: ${{ inputs.teleport_tag }}
+          INPUT_PUSH: ${{ inputs.push_image }}
+          EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           OWNER: ${{ github.repository_owner }}
         run: |
@@ -69,14 +75,20 @@ jobs:
           fi
           prerelease=false
           [[ "$tag" == *-* ]] && prerelease=true
+          push=true
+          [[ "$EVENT" == "workflow_dispatch" && "$INPUT_PUSH" != "true" ]] && push=false
           {
             echo "tag=${tag}"
             echo "version=${tag#v}"
             echo "prerelease=${prerelease}"
-            echo "image=ghcr.io/${OWNER,,}/teleport"
+            echo "registry=ghcr.io/${OWNER,,}"
+            echo "push=${push}"
           } >> "$GITHUB_OUTPUT"
-          echo "Construction de ${UPSTREAM_REPO}@${tag} (prerelease=${prerelease})" >> "$GITHUB_STEP_SUMMARY"
+          echo "Construction de ${UPSTREAM_REPO}@${tag} (prerelease=${prerelease}, push images=${push})" >> "$GITHUB_STEP_SUMMARY"
 
+  # ---------------------------------------------------------------------------
+  # Binaires Linux (serveur + clients)
+  # ---------------------------------------------------------------------------
   build-linux:
     name: Binaires linux-${{ matrix.arch }}
     needs: prepare
@@ -147,6 +159,23 @@ jobs:
 
           ls -la build/artifacts
 
+      # La cible upstream `build-archive` embarque build.assets/LICENSE-community,
+      # licence réservée aux binaires distribués par Gravitational. Nos binaires,
+      # compilés depuis les sources, sont sous AGPLv3 : on remplace le fichier.
+      - name: Licence AGPLv3 dans les archives
+        working-directory: teleport/build/artifacts
+        run: |
+          set -euo pipefail
+          for f in *.tar.gz; do
+            tmp="$(mktemp -d)"
+            tar -xzf "$f" -C "$tmp"
+            rm -f "$tmp"/teleport/LICENSE-community
+            cp "${GITHUB_WORKSPACE}/teleport/LICENSE" "$tmp/teleport/LICENSE"
+            tar -C "$tmp" --sort=name --owner=0 --group=0 --numeric-owner -cf - teleport | gzip -n > "$f"
+            rm -rf "$tmp"
+            echo "$f :"; tar -tzf "$f" | grep -i license
+          done
+
       - name: Sommes de contrôle
         working-directory: teleport/build/artifacts
         run: |
@@ -161,13 +190,131 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # ---------------------------------------------------------------------------
+  # Client Windows (tsh.exe, tctl.exe, tbot.exe), cross-compilé (mingw) dans la
+  # buildbox Ubuntu officielle via `make -C build.assets release-windows-unsigned`.
+  # ---------------------------------------------------------------------------
+  build-windows:
+    name: Client windows-amd64
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Libérer de l'espace disque
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Checkout Teleport ${{ needs.prepare.outputs.tag }}
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.prepare.outputs.tag }}
+          path: teleport
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+
+      - name: Installer Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: teleport/go.mod
+          cache: false
+
+      - name: Build (make -C build.assets release-windows-unsigned)
+        working-directory: teleport
+        run: |
+          set -euo pipefail
+          export GOCACHE="${RUNNER_TEMP}/gocache"
+          mkdir -p "$GOCACHE"
+          # Upstream ne met que tsh et tctl dans l'archive Windows du Makefile ;
+          # on ajoute tbot (transmis au conteneur via MAKEFLAGS).
+          make -C build.assets release-windows-unsigned 'BINS_windows=tsh tctl tbot'
+          ls -la ./*.zip
+
+      - name: Signature Authenticode (optionnelle)
+        id: cert
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_SIGNING_CERT_PFX_B64 }}
+        run: |
+          if [[ -n "$CERT_B64" ]]; then
+            echo "$CERT_B64" | base64 -d > "${RUNNER_TEMP}/cert.pfx"
+            sudo apt-get update -qq && sudo apt-get install -y -qq osslsigncode
+            echo "sign=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Secret WINDOWS_SIGNING_CERT_PFX_B64 absent : binaires Windows non signés"
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Archive teleport-${{ needs.prepare.outputs.tag }}-windows-amd64-bin.zip
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SIGN: ${{ steps.cert.outputs.sign }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/win"
+          mkdir -p "$work" dist
+          unzip -q teleport/teleport-*-windows-amd64-bin-unsigned.zip -d "$work"
+          cd "$work/teleport"
+          for bin in tsh tctl tbot; do
+            src=""
+            for cand in "${bin}-unsigned.exe" "${bin}.exe" "${bin}"; do
+              [[ -f "$cand" ]] && { src="$cand"; break; }
+            done
+            [[ -n "$src" ]] || { echo "::error::${bin} absent de l'archive"; exit 1; }
+            if [[ "$SIGN" == "true" ]]; then
+              pass=()
+              [[ -n "$CERT_PASSWORD" ]] && pass=(-pass "$CERT_PASSWORD")
+              osslsigncode sign -pkcs12 "${RUNNER_TEMP}/cert.pfx" "${pass[@]}" \
+                -n "Teleport" -t http://timestamp.digicert.com -h sha2 \
+                -in "$src" -out "${bin}.signed.exe"
+              rm -f "$src"
+              mv "${bin}.signed.exe" "${bin}.exe"
+            elif [[ "$src" != "${bin}.exe" ]]; then
+              mv "$src" "${bin}.exe"
+            fi
+          done
+          cp "${GITHUB_WORKSPACE}/teleport/LICENSE" LICENSE
+          ls -la
+          cd "$work"
+          out="${GITHUB_WORKSPACE}/dist/teleport-${TAG}-windows-amd64-bin.zip"
+          zip -9 -q -r "$out" teleport
+          cd "${GITHUB_WORKSPACE}/dist"
+          sha256sum "$(basename "$out")" > "$(basename "$out").sha256"
+          cat ./*.sha256
+          rm -f "${RUNNER_TEMP}/cert.pfx"
+
+      - name: Publier les artefacts du job
+        uses: actions/upload-artifact@v5
+        with:
+          name: teleport-windows-amd64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Images teleport et tbot, à partir des binaires Linux
+  # ---------------------------------------------------------------------------
   docker:
-    name: Image Docker
+    name: Image ${{ matrix.image }}
     needs: [prepare, build-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: teleport
+            target: teleport
+            description: Teleport
+          - image: tbot
+            target: tbot
+            description: Teleport Machine ID agent (tbot)
     steps:
       - name: Checkout (Dockerfile)
         uses: actions/checkout@v5
@@ -190,7 +337,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ needs.prepare.outputs.image }}
+          images: ${{ needs.prepare.outputs.registry }}/${{ matrix.image }}
           flavor: |
             latest=false
           tags: |
@@ -198,16 +345,16 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
             type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
           labels: |
-            org.opencontainers.image.title=teleport
+            org.opencontainers.image.title=${{ matrix.image }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
-            org.opencontainers.image.description=Teleport ${{ needs.prepare.outputs.tag }} (community, build depuis les sources)
-            org.opencontainers.image.licenses=AGPL-3.0
+            org.opencontainers.image.description=${{ matrix.description }} ${{ needs.prepare.outputs.tag }} (community, build depuis les sources)
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
 
       - name: Configurer Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Connexion à GHCR
-        if: github.event_name == 'push' || inputs.push_image
+        if: needs.prepare.outputs.push == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -219,8 +366,9 @@ jobs:
         with:
           context: docker
           file: docker/Dockerfile
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' || inputs.push_image }}
+          push: ${{ needs.prepare.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
@@ -230,15 +378,91 @@ jobs:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           {
-            echo "### Image Docker"
+            echo "### Image ${{ matrix.image }}"
             echo '```'
             echo "$TAGS"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # ---------------------------------------------------------------------------
+  # Image teleport-operator, compilée depuis les sources avec le Dockerfile
+  # upstream (integrations/operator/Dockerfile.gha, cross-compilation CGO).
+  # ---------------------------------------------------------------------------
+  operator:
+    name: Image teleport-operator
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout Teleport ${{ needs.prepare.outputs.tag }}
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.prepare.outputs.tag }}
+          path: teleport
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+
+      - name: Métadonnées de l'image
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.prepare.outputs.registry }}/teleport-operator
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+          labels: |
+            org.opencontainers.image.title=teleport-operator
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.description=Teleport Kubernetes Operator ${{ needs.prepare.outputs.tag }} (community, build depuis les sources)
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+
+      - name: Configurer Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Connexion à GHCR
+        if: needs.prepare.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: teleport
+          file: teleport/integrations/operator/Dockerfile.gha
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+      - name: Résumé
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Image teleport-operator"
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # GitHub Release (uniquement sur tag)
+  # ---------------------------------------------------------------------------
   release:
     name: GitHub Release
-    needs: [prepare, build-linux, docker]
+    needs: [prepare, build-linux, build-windows, docker, operator]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
@@ -247,14 +471,14 @@ jobs:
       - name: Récupérer tous les binaires
         uses: actions/download-artifact@v6
         with:
-          pattern: teleport-linux-*
+          pattern: teleport-*
           path: dist
           merge-multiple: true
 
       - name: Fichier SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
 
       - name: Créer la release
@@ -264,11 +488,17 @@ jobs:
           name: Teleport ${{ needs.prepare.outputs.tag }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           body: |
-            Build de [gravitational/teleport@${{ needs.prepare.outputs.tag }}](https://github.com/gravitational/teleport/releases/tag/${{ needs.prepare.outputs.tag }}) (édition communautaire), depuis les sources.
+            Build de [gravitational/teleport@${{ needs.prepare.outputs.tag }}](https://github.com/gravitational/teleport/tree/${{ needs.prepare.outputs.tag }}) (édition communautaire), compilé depuis les sources non modifiées.
 
-            **Image Docker :** `${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}` (linux/amd64, linux/arm64)
+            Build non officiel, sans lien avec Gravitational, Inc. Binaires et images distribués sous licence **GNU AGPLv3**. Le code source correspondant est celui du tag upstream ci-dessus.
+
+            **Images Docker** (linux/amd64, linux/arm64) :
+            - `${{ needs.prepare.outputs.registry }}/teleport:${{ needs.prepare.outputs.version }}`
+            - `${{ needs.prepare.outputs.registry }}/tbot:${{ needs.prepare.outputs.version }}`
+            - `${{ needs.prepare.outputs.registry }}/teleport-operator:${{ needs.prepare.outputs.version }}`
           files: |
             dist/*.tar.gz
+            dist/*.zip
             dist/*.sha256
             dist/SHA256SUMS
           fail_on_unmatched_files: true
