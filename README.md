@@ -1,59 +1,59 @@
 # goteleport-build
 
-Pipeline GitHub Actions qui construit [Teleport](https://github.com/gravitational/teleport)
-(édition communautaire) depuis les sources upstream non modifiées, à chaque tag.
+GitHub Actions pipeline that builds [Teleport](https://github.com/gravitational/teleport)
+(Community Edition) from unmodified upstream sources, on every tag.
 
-> Build **non officiel**, sans lien avec Gravitational, Inc. Le pipeline, les
-> binaires et les images qu'il produit sont sous licence **GNU AGPLv3**
-> (voir [Licence](#licence)).
+> **Unofficial** build, not affiliated with Gravitational, Inc. The pipeline and the
+> binaries and images it produces are licensed under the **GNU AGPLv3**
+> (see [License](#license)).
 
-## Utilisation
+## Usage
 
-Pousser dans ce dépôt un tag portant **le même nom qu'un tag upstream** :
+Push a tag to this repository with **the same name as an upstream tag**:
 
 ```bash
 git tag -a v18.11.10 -m "Build Teleport v18.11.10"
 git push origin v18.11.10
 ```
 
-Le workflow [`.github/workflows/build-teleport.yml`](.github/workflows/build-teleport.yml)
-enchaîne ces jobs :
+The workflow [`.github/workflows/build-teleport.yml`](.github/workflows/build-teleport.yml)
+runs these jobs:
 
-| Job | Rôle |
+| Job | Purpose |
 | --- | --- |
-| **prepare** | Vérifie que le tag existe dans `gravitational/teleport`. |
-| **build-linux** (amd64, arm64) | `make -C build.assets release-<arch>` sur runners natifs, dans les buildbox officielles (CentOS 7, glibc large, FIDO2/PIV, BPF, client RDP, web UI). |
-| **build-windows** | `make -C build.assets release-windows-unsigned` (cross-compilation mingw dans la buildbox Ubuntu officielle) : `tsh.exe`, `tctl.exe`, `tbot.exe`. Signature Authenticode optionnelle. |
-| **docker** (teleport, tbot) | Images distroless multi-arch construites à partir des binaires Linux ([`docker/Dockerfile`](docker/Dockerfile)). |
-| **operator** | Image `teleport-operator` compilée depuis les sources avec le Dockerfile upstream (`integrations/operator/Dockerfile.gha`). |
-| **release** | GitHub Release avec toutes les archives, leurs `.sha256` et `SHA256SUMS`. |
+| **prepare** | Checks that the tag exists in `gravitational/teleport`. |
+| **build-linux** (amd64, arm64) | `make -C build.assets release-<arch>` on native runners, inside the official buildboxes (CentOS 7 for broad glibc compatibility, FIDO2/PIV, BPF, RDP client, web UI). |
+| **build-windows** | `make -C build.assets release-windows-unsigned` (mingw cross-compilation in the official Ubuntu buildbox): `tsh.exe`, `tctl.exe`, `tbot.exe`. Optional Authenticode signing. |
+| **docker** (teleport, tbot) | Multi-arch distroless images built from the Linux binaries ([`docker/Dockerfile`](docker/Dockerfile)). |
+| **operator** | `teleport-operator` image built from source with the upstream Dockerfile (`integrations/operator/Dockerfile.gha`). |
+| **release** | GitHub Release with all archives, their `.sha256` files and `SHA256SUMS`. |
 
-On peut aussi lancer le workflow à la main (onglet *Actions* → *Build Teleport* →
-*Run workflow*) en donnant le tag upstream. Dans ce cas aucune release n'est créée.
+You can also run the workflow manually (*Actions* tab → *Build Teleport* →
+*Run workflow*) with an upstream tag. No release is created in that case.
 
-## Artefacts produits
+## Artifacts
 
-| Fichier | Contenu |
+| File | Contents |
 | --- | --- |
-| `teleport-vX.Y.Z-linux-{amd64,arm64}-bin.tar.gz` | `teleport`, `tctl`, `tsh`, `tbot`, `fdpass-teleport`, `teleport-update`, script `install`, exemples |
-| `teleport-vX.Y.Z-linux-amd64-centos7-bin.tar.gz` | copie de l'archive amd64 (nommage upstream) |
-| `teleport-update-vX.Y.Z-linux-{amd64,arm64}-bin.tar.gz` | `teleport-update` seul |
+| `teleport-vX.Y.Z-linux-{amd64,arm64}-bin.tar.gz` | `teleport`, `tctl`, `tsh`, `tbot`, `fdpass-teleport`, `teleport-update`, `install` script, examples |
+| `teleport-vX.Y.Z-linux-amd64-centos7-bin.tar.gz` | copy of the amd64 archive (upstream naming) |
+| `teleport-update-vX.Y.Z-linux-{amd64,arm64}-bin.tar.gz` | `teleport-update` only |
 | `teleport-vX.Y.Z-windows-amd64-bin.zip` | `tsh.exe`, `tctl.exe`, `tbot.exe` |
 
-Toutes les archives contiennent le texte de la licence AGPLv3 (`LICENSE`).
+Every archive includes the AGPLv3 license text (`LICENSE`).
 
-## Images Docker (linux/amd64, linux/arm64)
+## Docker images (linux/amd64, linux/arm64)
 
-| Image | Usage |
+| Image | Use |
 | --- | --- |
-| `ghcr.io/<owner>/teleport` | auth, proxy et agents (charts `teleport-cluster`, `teleport-kube-agent`) |
-| `ghcr.io/<owner>/tbot` | Machine ID (chart `tbot`) |
-| `ghcr.io/<owner>/teleport-operator` | opérateur Kubernetes (`teleport-cluster`, `operator.enabled=true`) |
+| `ghcr.io/<owner>/teleport` | auth, proxy and agents (`teleport-cluster`, `teleport-kube-agent` charts) |
+| `ghcr.io/<owner>/tbot` | Machine ID (`tbot` chart) |
+| `ghcr.io/<owner>/teleport-operator` | Kubernetes operator (`teleport-cluster`, `operator.enabled=true`) |
 
-Tags : `X.Y.Z`, plus `X.Y` et `X` pour les versions stables (les pré-versions comme
-`-rc.1` n'ont que le tag complet ; pas de `latest`).
+Tags: `X.Y.Z`, plus `X.Y` and `X` for stable versions (pre-releases such as `-rc.1`
+only get the full tag; there is no `latest`).
 
-Exemple avec Helm :
+Helm example:
 
 ```bash
 helm install teleport teleport/teleport-cluster --version 18.11.10 \
@@ -69,42 +69,47 @@ helm install tbot teleport/tbot --version 18.11.10 \
 
 ## Configuration
 
-- **GHCR** : le push utilise `GITHUB_TOKEN`, rien à configurer. À la première
-  publication chaque package est privé ; changer sa visibilité dans les paramètres
-  du package si besoin (sinon prévoir un `imagePullSecrets` côté Kubernetes).
-- **Secrets optionnels** :
+- **GHCR**: images are pushed with `GITHUB_TOKEN`; nothing to configure. Each package
+  is private after its first publication; change its visibility in the package
+  settings if needed (otherwise use an `imagePullSecrets` on the Kubernetes side).
+- **Optional secrets**:
 
-  | Secret | Effet |
+  | Secret | Effect |
   | --- | --- |
-  | `TELEPORT_UPDATE_ARTIFACT_SIGNATURE_PUBLIC_KEY_B64`, `TELEPORT_UPDATE_ARTIFACT_SIGNATURE_BACKUP_PUBLIC_KEY_B64` | Clés publiques intégrées à `teleport-update` pour vérifier les artefacts de mise à jour. Sans elles : build avec `TELEPORT_UPDATE_DEV_BUILD=1`. |
-  | `WINDOWS_SIGNING_CERT_PFX_B64` (+ `WINDOWS_SIGNING_CERT_PASSWORD` si le PFX en a un) | Certificat de signature de code (PFX en base64) pour signer les `.exe`. Sans lui : binaires Windows non signés (SmartScreen avertira). |
+  | `TELEPORT_UPDATE_ARTIFACT_SIGNATURE_PUBLIC_KEY_B64`, `TELEPORT_UPDATE_ARTIFACT_SIGNATURE_BACKUP_PUBLIC_KEY_B64` | Public keys embedded in `teleport-update` to verify update artifacts. Without them, the build uses `TELEPORT_UPDATE_DEV_BUILD=1`. |
+  | `WINDOWS_SIGNING_CERT_PFX_B64` (+ `WINDOWS_SIGNING_CERT_PASSWORD` if the PFX has one) | Code-signing certificate (base64-encoded PFX) used to sign the `.exe` files. Without it, Windows binaries are unsigned (SmartScreen will warn). |
 
-## Limites
+## Limitations
 
-- Pas d'Enterprise : le sous-module `e` est privé.
-- Pas de binaires macOS ni de Teleport Connect.
-- Le job arm64 utilise le runner `ubuntu-24.04-arm`. Pour un dépôt privé, vérifier
-  que votre offre GitHub donne accès aux runners arm64.
-- Les mises à jour automatiques (`teleport-update`, `kube-agent-updater`) téléchargent
-  par défaut les binaires officiels de Gravitational : désactivez-les ou pointez-les
-  vers votre propre hébergement.
-- Un build prend de l'ordre de 30 à 60 minutes par architecture.
+- No Enterprise edition: the `e` submodule is private.
+- No macOS binaries and no Teleport Connect.
+- The arm64 job uses the `ubuntu-24.04-arm` runner. For a private repository, check
+  that your GitHub plan gives access to arm64 runners.
+- Automatic updates (`teleport-update`, `kube-agent-updater`) download Gravitational's
+  official binaries by default: disable them or point them to your own hosting.
+- A build takes roughly 30 to 60 minutes per architecture.
 
-## Licence
+## Supported Teleport versions
 
-Ce dépôt (workflow, Dockerfile, scripts) est distribué sous licence
-**GNU Affero General Public License v3.0 ou ultérieure** : voir [`LICENSE`](LICENSE).
+Teleport has no "LTS" designation. Gravitational ships one major version per year and
+provides security support for the current and previous major versions, 24 months
+each (see [Upcoming Releases](https://goteleport.com/docs/upcoming-releases/)).
+Upgrades cannot skip a major version (16 → 17 → 18).
 
-Les binaires et images produits par ce pipeline sont compilés depuis le code source
-de Teleport, lui-même sous AGPLv3 (le module `api/` est sous Apache 2.0). Ils sont
-donc distribués sous **AGPLv3**. Le code source correspondant à chaque release est
-celui du tag upstream de même nom :
-`https://github.com/gravitational/teleport/tree/<tag>`, sans modification.
+## License
 
-Ils ne relèvent **pas** de la « Teleport Community Edition License » : celle-ci ne
-s'applique qu'aux binaires distribués par Gravitational. Les archives upstream
-contiennent normalement `LICENSE-community` ; le pipeline le remplace par le texte de
-l'AGPLv3.
+This repository (workflow, Dockerfile, scripts) is licensed under the
+**GNU Affero General Public License v3.0 or later**: see [`LICENSE`](LICENSE).
 
-« Teleport » est une marque de Gravitational, Inc. ; ce projet n'est ni affilié ni
-approuvé par Gravitational.
+The binaries and images produced by this pipeline are compiled from the Teleport
+source code, itself licensed under the AGPLv3 (the `api/` module is Apache 2.0).
+They are therefore distributed under the **AGPLv3**. The corresponding source code
+for each release is the upstream tag with the same name,
+`https://github.com/gravitational/teleport/tree/<tag>`, unmodified.
+
+They are **not** covered by the "Teleport Community Edition License", which only
+applies to binaries distributed by Gravitational. Upstream archives normally ship
+`LICENSE-community`; this pipeline replaces it with the AGPLv3 text.
+
+"Teleport" is a trademark of Gravitational, Inc.; this project is neither affiliated
+with nor endorsed by Gravitational.
