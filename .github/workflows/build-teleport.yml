@@ -1,0 +1,274 @@
+# Build de Teleport (édition communautaire) depuis les sources upstream.
+#
+# Déclenchement :
+#   - push d'un tag `vX.Y.Z` (ou `vX.Y.Z-rc.N`, …) dans CE dépôt : on construit
+#     le tag du même nom de gravitational/teleport ;
+#   - manuel (workflow_dispatch) avec le tag upstream en paramètre.
+#
+# Produit :
+#   - les archives binaires Linux amd64 / arm64 (teleport, tctl, tsh, tbot,
+#     fdpass-teleport, teleport-update) via les cibles officielles
+#     `make -C build.assets release-<arch>` (buildbox CentOS 7 => glibc large) ;
+#   - une image Docker multi-arch distroless poussée sur GHCR ;
+#   - une GitHub Release avec les archives et les sommes SHA-256 (sur tag).
+
+name: Build Teleport
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      teleport_tag:
+        description: "Tag upstream gravitational/teleport à construire (ex: v18.11.10)"
+        required: true
+        type: string
+      push_image:
+        description: "Pousser l'image Docker sur GHCR"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-teleport-${{ github.ref }}-${{ inputs.teleport_tag }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: gravitational/teleport
+
+jobs:
+  prepare:
+    name: Préparation
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - name: Déterminer le tag à construire
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.teleport_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag invalide '$tag' (attendu vX.Y.Z[-suffixe])"
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --tags "https://github.com/${UPSTREAM_REPO}" "refs/tags/${tag}" >/dev/null; then
+            echo "::error::Le tag ${tag} n'existe pas dans ${UPSTREAM_REPO}"
+            exit 1
+          fi
+          prerelease=false
+          [[ "$tag" == *-* ]] && prerelease=true
+          {
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+            echo "prerelease=${prerelease}"
+            echo "image=ghcr.io/${OWNER,,}/teleport"
+          } >> "$GITHUB_OUTPUT"
+          echo "Construction de ${UPSTREAM_REPO}@${tag} (prerelease=${prerelease})" >> "$GITHUB_STEP_SUMMARY"
+
+  build-linux:
+    name: Binaires linux-${{ matrix.arch }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Les builds CentOS 7 upstream ne se cross-compilent pas :
+          # chaque arch tourne sur un runner natif.
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Libérer de l'espace disque
+        run: |
+          set -x
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Checkout Teleport ${{ needs.prepare.outputs.tag }}
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.prepare.outputs.tag }}
+          path: teleport
+          fetch-depth: 1
+          persist-credentials: false
+          # Le sous-module `e` (Enterprise) est privé : on ne le récupère pas.
+          submodules: false
+
+      # Le Makefile de build.assets appelle `go` sur l'hôte (détection d'arch,
+      # versions des outils) avant de lancer les conteneurs de build.
+      - name: Installer Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: teleport/go.mod
+          cache: false
+
+      - name: Build (make -C build.assets release-${{ matrix.arch }})
+        working-directory: teleport
+        env:
+          # Clés publiques de vérification des artefacts de mise à jour
+          # (teleport-update). Optionnelles : sans elles on fait un build "dev".
+          TELEPORT_UPDATE_ARTIFACT_SIGNATURE_PUBLIC_KEY_B64: ${{ secrets.TELEPORT_UPDATE_ARTIFACT_SIGNATURE_PUBLIC_KEY_B64 }}
+          TELEPORT_UPDATE_ARTIFACT_SIGNATURE_BACKUP_PUBLIC_KEY_B64: ${{ secrets.TELEPORT_UPDATE_ARTIFACT_SIGNATURE_BACKUP_PUBLIC_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          # En CI le Makefile monte $GOCACHE dans le conteneur : il doit exister
+          # et appartenir à l'utilisateur du runner (sinon /go/cache root-only).
+          export GOCACHE="${RUNNER_TEMP}/gocache"
+          mkdir -p "$GOCACHE"
+
+          extra=()
+          if [[ -z "${TELEPORT_UPDATE_ARTIFACT_SIGNATURE_PUBLIC_KEY_B64}" || -z "${TELEPORT_UPDATE_ARTIFACT_SIGNATURE_BACKUP_PUBLIC_KEY_B64}" ]]; then
+            echo "::warning::Clés de signature teleport-update absentes : build avec TELEPORT_UPDATE_DEV_BUILD=1"
+            # Variable de ligne de commande => transmise aux make imbriqués
+            # (et au conteneur) via MAKEFLAGS.
+            extra+=(TELEPORT_UPDATE_DEV_BUILD=1)
+          fi
+
+          make -C build.assets "release-${{ matrix.arch }}" "${extra[@]}"
+
+          ls -la build/artifacts
+
+      - name: Sommes de contrôle
+        working-directory: teleport/build/artifacts
+        run: |
+          for f in *.tar.gz; do sha256sum "$f" > "$f.sha256"; done
+          cat ./*.sha256
+
+      - name: Publier les artefacts du job
+        uses: actions/upload-artifact@v5
+        with:
+          name: teleport-linux-${{ matrix.arch }}
+          path: teleport/build/artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  docker:
+    name: Image Docker
+    needs: [prepare, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout (Dockerfile)
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Récupérer les binaires amd64
+        uses: actions/download-artifact@v6
+        with:
+          name: teleport-linux-amd64
+          path: docker/dist/linux-amd64
+
+      - name: Récupérer les binaires arm64
+        uses: actions/download-artifact@v6
+        with:
+          name: teleport-linux-arm64
+          path: docker/dist/linux-arm64
+
+      - name: Métadonnées de l'image
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.prepare.outputs.image }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+          labels: |
+            org.opencontainers.image.title=teleport
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.description=Teleport ${{ needs.prepare.outputs.tag }} (community, build depuis les sources)
+            org.opencontainers.image.licenses=AGPL-3.0
+
+      - name: Configurer Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Connexion à GHCR
+        if: github.event_name == 'push' || inputs.push_image
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' || inputs.push_image }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+      - name: Résumé
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Image Docker"
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: GitHub Release
+    needs: [prepare, build-linux, docker]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Récupérer tous les binaires
+        uses: actions/download-artifact@v6
+        with:
+          pattern: teleport-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Fichier SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Créer la release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Teleport ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          body: |
+            Build de [gravitational/teleport@${{ needs.prepare.outputs.tag }}](https://github.com/gravitational/teleport/releases/tag/${{ needs.prepare.outputs.tag }}) (édition communautaire), depuis les sources.
+
+            **Image Docker :** `${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}` (linux/amd64, linux/arm64)
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
