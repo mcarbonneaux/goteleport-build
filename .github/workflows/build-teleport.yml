@@ -493,9 +493,9 @@ jobs:
             Build non officiel, sans lien avec Gravitational, Inc. Binaires et images distribués sous licence **GNU AGPLv3**. Le code source correspondant est celui du tag upstream ci-dessus.
 
             **Images Docker** (linux/amd64, linux/arm64) :
-            - `${{ needs.prepare.outputs.registry }}/teleport:${{ needs.prepare.outputs.version }}`
-            - `${{ needs.prepare.outputs.registry }}/tbot:${{ needs.prepare.outputs.version }}`
-            - `${{ needs.prepare.outputs.registry }}/teleport-operator:${{ needs.prepare.outputs.version }}`
+            - [`${{ needs.prepare.outputs.registry }}/teleport:${{ needs.prepare.outputs.version }}`](${{ github.server_url }}/${{ github.repository }}/pkgs/container/teleport)
+            - [`${{ needs.prepare.outputs.registry }}/tbot:${{ needs.prepare.outputs.version }}`](${{ github.server_url }}/${{ github.repository }}/pkgs/container/tbot)
+            - [`${{ needs.prepare.outputs.registry }}/teleport-operator:${{ needs.prepare.outputs.version }}`](${{ github.server_url }}/${{ github.repository }}/pkgs/container/teleport-operator)
           files: |
             dist/*.tar.gz
             dist/*.zip
