@@ -229,9 +229,14 @@ jobs:
           set -euo pipefail
           export GOCACHE="${RUNNER_TEMP}/gocache"
           mkdir -p "$GOCACHE"
-          # Upstream ne met que tsh et tctl dans l'archive Windows du Makefile ;
-          # on ajoute tbot (transmis au conteneur via MAKEFLAGS).
-          make -C build.assets release-windows-unsigned 'BINS_windows=tsh tctl tbot'
+          # Variables transmises au conteneur via MAKEFLAGS :
+          # - BINS_windows : upstream ne met que tsh et tctl dans l'archive
+          #   Windows du Makefile ; on ajoute tbot.
+          # - FIDO2=no : sinon le Makefile détecte la libfido2 *Linux* de la
+          #   buildbox et l'active, ce qui casse l'édition de liens mingw.
+          #   Comme le build officiel (build.ps1), tsh.exe utilise l'API
+          #   WebAuthn native de Windows.
+          make -C build.assets release-windows-unsigned 'BINS_windows=tsh tctl tbot' FIDO2=no
           ls -la ./*.zip
 
       - name: Signature Authenticode (optionnelle)
