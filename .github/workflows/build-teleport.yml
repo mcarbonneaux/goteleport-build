@@ -11,8 +11,11 @@
 #   - les archives binaires Linux amd64 / arm64 (teleport, tctl, tsh, tbot,
 #     fdpass-teleport, teleport-update) via les cibles officielles
 #     `make -C build.assets release-<arch>` (buildbox CentOS 7 => glibc large) ;
+#   - les archives macOS amd64 / arm64 (non signées) ;
 #   - l'archive du client Windows (tsh.exe, tctl.exe, tbot.exe) ;
-#   - les images Docker multi-arch teleport, tbot et teleport-operator sur GHCR ;
+#   - l'event handler (archives linux/darwin amd64/arm64) ;
+#   - les images Docker multi-arch teleport, tbot, teleport-operator et
+#     teleport-plugin-event-handler sur GHCR ;
 #   - une GitHub Release avec les archives et les sommes SHA-256 (sur tag).
 
 name: Build Teleport
@@ -190,6 +193,17 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Web UI compilée (buildbox Node) réutilisée par le build macOS : même
+      # source => même SHA dans webassets/oss-sha => pas de rebuild sur macOS.
+      - name: Publier les web assets
+        if: matrix.arch == 'amd64'
+        uses: actions/upload-artifact@v5
+        with:
+          name: webassets
+          path: teleport/webassets/
+          if-no-files-found: error
+          retention-days: 3
+
   # ---------------------------------------------------------------------------
   # Client Windows (tsh.exe, tctl.exe, tbot.exe), cross-compilé (mingw) dans la
   # buildbox Ubuntu officielle via `make -C build.assets release-windows-unsigned`.
@@ -297,6 +311,100 @@ jobs:
         with:
           name: teleport-windows-amd64
           path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Binaires macOS (teleport, tctl, tsh, tbot, fdpass-teleport) via la cible
+  # upstream `make release-darwin-unsigned`, sur runners macOS natifs.
+  # Non signés / non notarisés (pas de certificat Apple). libfido2 est
+  # compilée en statique comme upstream (make build-fido2).
+  # ---------------------------------------------------------------------------
+  build-macos:
+    name: Binaires darwin-${{ matrix.arch }}
+    needs: [prepare, build-linux]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
+    steps:
+      - name: Checkout Teleport ${{ needs.prepare.outputs.tag }}
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.prepare.outputs.tag }}
+          path: teleport
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+
+      - name: Récupérer les web assets (build Linux)
+        uses: actions/download-artifact@v6
+        with:
+          name: webassets
+          path: teleport/webassets
+
+      - name: Installer Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: teleport/go.mod
+          cache: false
+
+      - name: Outils (cmake, pkg-config, Rust)
+        working-directory: teleport
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null || brew install cmake
+          command -v pkg-config >/dev/null || brew install pkgconf
+          # Installe la toolchain épinglée par rust-toolchain.toml.
+          # (rustup >= 1.28 ; `rustup show` pour les versions antérieures)
+          rustup toolchain install || rustup show
+          rustup show active-toolchain
+          cargo --version
+
+      - name: libfido2 statique (make build-fido2)
+        working-directory: teleport
+        run: |
+          set -euo pipefail
+          make build-fido2 ARCH=${{ matrix.arch }}
+          echo "PKG_CONFIG_PATH=$(make --no-print-directory print-fido2-pkg-path)" >> "$GITHUB_ENV"
+
+      - name: Build (make release-darwin-unsigned)
+        working-directory: teleport
+        run: |
+          set -euo pipefail
+          export GOCACHE="${RUNNER_TEMP}/gocache"
+          make release-darwin-unsigned OS=darwin ARCH=${{ matrix.arch }} FIDO2=static PIV=yes
+          ls -la build/artifacts
+
+      - name: Licence AGPLv3 dans l'archive + sommes de contrôle
+        working-directory: teleport/build/artifacts
+        run: |
+          set -euo pipefail
+          for f in *.tar.gz; do
+            tmp="$(mktemp -d)"
+            tar -xzf "$f" -C "$tmp"
+            rm -f "$tmp"/teleport/LICENSE-community
+            cp "${GITHUB_WORKSPACE}/teleport/LICENSE" "$tmp/teleport/LICENSE"
+            # tar BSD (macOS) : pas de --sort, on fixe juste propriétaire/groupe.
+            tar -C "$tmp" --uid 0 --gid 0 -cf - teleport | gzip -n > "$f"
+            rm -rf "$tmp"
+            echo "$f :"; tar -tzf "$f"
+            shasum -a 256 "$f" > "$f.sha256"
+          done
+          cat ./*.sha256
+
+      - name: Publier les artefacts du job
+        uses: actions/upload-artifact@v5
+        with:
+          name: teleport-darwin-${{ matrix.arch }}
+          path: teleport/build/artifacts/*
           if-no-files-found: error
           retention-days: 14
 
@@ -463,11 +571,132 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
+  # Teleport Event Handler (export des événements d'audit vers Fluentd) :
+  # module Go autonome sans CGO, cross-compilé pour Linux et macOS, plus
+  # l'image teleport-plugin-event-handler (Dockerfile upstream).
+  # ---------------------------------------------------------------------------
+  event-handler:
+    name: Event handler
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout Teleport ${{ needs.prepare.outputs.tag }}
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.prepare.outputs.tag }}
+          path: teleport
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+
+      - name: Installer Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: teleport/integrations/event-handler/go.mod
+          cache: false
+
+      - name: Build (make release, linux/darwin × amd64/arm64)
+        working-directory: teleport/integrations/event-handler
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/dist" "${GITHUB_WORKSPACE}/docker-ctx"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os="${target%/*}"; arch="${target#*/}"
+            # GITREF : `git describe` échoue sur un clone superficiel.
+            make release OS="$os" ARCH="$arch" VERSION="$VERSION" GITREF="$TAG"
+            archive="teleport-event-handler-${TAG}-${os}-${arch}-bin.tar.gz"
+            # Ajout de la licence AGPLv3 dans l'archive.
+            tmp="$(mktemp -d)"
+            tar -xzf "$archive" -C "$tmp"
+            cp "${GITHUB_WORKSPACE}/teleport/LICENSE" "$tmp/teleport-event-handler/LICENSE"
+            tar -C "$tmp" --sort=name --owner=0 --group=0 --numeric-owner -cf - teleport-event-handler \
+              | gzip -n > "${GITHUB_WORKSPACE}/dist/${archive}"
+            rm -rf "$tmp" "$archive"
+            # Le Dockerfile upstream copie *${TARGETARCH}*.tar.gz : le contexte
+            # ne doit contenir que les archives Linux.
+            if [[ "$os" == linux ]]; then
+              cp "${GITHUB_WORKSPACE}/dist/${archive}" "${GITHUB_WORKSPACE}/docker-ctx/"
+            fi
+          done
+          cd "${GITHUB_WORKSPACE}/dist"
+          for f in *.tar.gz; do sha256sum "$f" > "$f.sha256"; done
+          cat ./*.sha256
+
+      - name: Publier les artefacts du job
+        uses: actions/upload-artifact@v5
+        with:
+          name: teleport-event-handler
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Métadonnées de l'image
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ needs.prepare.outputs.registry }}/teleport-plugin-event-handler
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+          labels: |
+            org.opencontainers.image.title=teleport-plugin-event-handler
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.description=Teleport Event Handler ${{ needs.prepare.outputs.tag }} (community, build depuis les sources)
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+
+      - name: Configurer Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Connexion à GHCR
+        if: needs.prepare.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push de l'image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: teleport/integrations/event-handler/Dockerfile
+          build-args: |
+            ARTIFACT_NAME=event-handler
+            TELEPORT_VERSION=${{ needs.prepare.outputs.version }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+      - name: Résumé
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Image teleport-plugin-event-handler"
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
   # GitHub Release (uniquement sur tag)
   # ---------------------------------------------------------------------------
   release:
     name: GitHub Release
-    needs: [prepare, build-linux, build-windows, docker, operator]
+    needs: [prepare, build-linux, build-windows, build-macos, docker, operator, event-handler]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
@@ -501,6 +730,7 @@ jobs:
             - [`${{ needs.prepare.outputs.registry }}/teleport:${{ needs.prepare.outputs.version }}`](${{ github.server_url }}/${{ github.repository }}/pkgs/container/teleport)
             - [`${{ needs.prepare.outputs.registry }}/tbot:${{ needs.prepare.outputs.version }}`](${{ github.server_url }}/${{ github.repository }}/pkgs/container/tbot)
             - [`${{ needs.prepare.outputs.registry }}/teleport-operator:${{ needs.prepare.outputs.version }}`](${{ github.server_url }}/${{ github.repository }}/pkgs/container/teleport-operator)
+            - [`${{ needs.prepare.outputs.registry }}/teleport-plugin-event-handler:${{ needs.prepare.outputs.version }}`](${{ github.server_url }}/${{ github.repository }}/pkgs/container/teleport-plugin-event-handler)
           files: |
             dist/*.tar.gz
             dist/*.zip

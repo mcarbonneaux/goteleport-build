@@ -23,9 +23,11 @@ runs these jobs:
 | --- | --- |
 | **prepare** | Checks that the tag exists in `gravitational/teleport`. |
 | **build-linux** (amd64, arm64) | `make -C build.assets release-<arch>` on native runners, inside the official buildboxes (CentOS 7 for broad glibc compatibility, FIDO2/PIV, BPF, RDP client, web UI). |
+| **build-macos** (arm64, amd64) | `make release-darwin-unsigned` on native macOS runners, with static libfido2 (`make build-fido2`) and the web UI reused from the Linux build. Unsigned, not notarized. |
 | **build-windows** | `make -C build.assets release-windows-unsigned` (mingw cross-compilation in the official Ubuntu buildbox): `tsh.exe`, `tctl.exe`, `tbot.exe`. Optional Authenticode signing. |
 | **docker** (teleport, tbot) | Multi-arch distroless images built from the Linux binaries ([`docker/Dockerfile`](docker/Dockerfile)). |
 | **operator** | `teleport-operator` image built from source with the upstream Dockerfile (`integrations/operator/Dockerfile.gha`). |
+| **event-handler** | `teleport-event-handler` (audit event export to Fluentd) for Linux and macOS, plus its image, using the upstream Makefile and Dockerfile (`integrations/event-handler`). |
 | **release** | GitHub Release with all archives, their `.sha256` files and `SHA256SUMS`. |
 
 You can also run the workflow manually (*Actions* tab → *Build Teleport* →
@@ -38,7 +40,9 @@ You can also run the workflow manually (*Actions* tab → *Build Teleport* →
 | `teleport-vX.Y.Z-linux-{amd64,arm64}-bin.tar.gz` | `teleport`, `tctl`, `tsh`, `tbot`, `fdpass-teleport`, `teleport-update`, `install` script, examples |
 | `teleport-vX.Y.Z-linux-amd64-centos7-bin.tar.gz` | copy of the amd64 archive (upstream naming) |
 | `teleport-update-vX.Y.Z-linux-{amd64,arm64}-bin.tar.gz` | `teleport-update` only |
+| `teleport-vX.Y.Z-darwin-{amd64,arm64}-bin-unsigned.tar.gz` | `teleport`, `tctl`, `tsh`, `tbot`, `fdpass-teleport` for macOS (unsigned) |
 | `teleport-vX.Y.Z-windows-amd64-bin.zip` | `tsh.exe`, `tctl.exe`, `tbot.exe` |
+| `teleport-event-handler-vX.Y.Z-{linux,darwin}-{amd64,arm64}-bin.tar.gz` | `teleport-event-handler` |
 
 Every archive includes the AGPLv3 license text (`LICENSE`).
 
@@ -49,6 +53,7 @@ Every archive includes the AGPLv3 license text (`LICENSE`).
 | `ghcr.io/<owner>/teleport` | auth, proxy and agents (`teleport-cluster`, `teleport-kube-agent` charts) |
 | `ghcr.io/<owner>/tbot` | Machine ID (`tbot` chart) |
 | `ghcr.io/<owner>/teleport-operator` | Kubernetes operator (`teleport-cluster`, `operator.enabled=true`) |
+| `ghcr.io/<owner>/teleport-plugin-event-handler` | Event handler (`teleport-plugin-event-handler` chart) |
 
 Tags: `X.Y.Z`, plus `X.Y` and `X` for stable versions (pre-releases such as `-rc.1`
 only get the full tag; there is no `latest`).
@@ -82,7 +87,11 @@ helm install tbot teleport/tbot --version 18.11.10 \
 ## Limitations
 
 - No Enterprise edition: the `e` submodule is private.
-- No macOS binaries and no Teleport Connect.
+- No Teleport Connect.
+- macOS binaries are not signed or notarized (no Apple certificate): Gatekeeper
+  blocks them until the quarantine attribute is removed
+  (`xattr -d com.apple.quarantine <file>`). `tsh` is not packaged as an app bundle,
+  so Touch ID is not available.
 - The arm64 job uses the `ubuntu-24.04-arm` runner. For a private repository, check
   that your GitHub plan gives access to arm64 runners.
 - Automatic updates (`teleport-update`, `kube-agent-updater`) download Gravitational's
