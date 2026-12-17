@@ -103,7 +103,8 @@ jobs:
             # libfido2 statique (clés de sécurité matérielles), comme upstream.
             make build-fido2 ARCH="$arch"
             pkgdir="$(make --no-print-directory print-fido2-pkg-path ARCH="$arch")"
-            PKG_CONFIG_PATH="$pkgdir" make build/tsh \
+            # La cible s'appelle $(BUILDDIR)/tsh : elle suit BUILDDIR.
+            PKG_CONFIG_PATH="$pkgdir" make "build/darwin-${arch}/tsh" \
               OS=darwin ARCH="$arch" FIDO2=static PIV=yes BUILDDIR="build/darwin-${arch}"
             file "build/darwin-${arch}/tsh"
             echo "::endgroup::"
