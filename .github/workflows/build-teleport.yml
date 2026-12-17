@@ -11,12 +11,15 @@
 #   - les archives binaires Linux amd64 / arm64 (teleport, tctl, tsh, tbot,
 #     fdpass-teleport, teleport-update) via les cibles officielles
 #     `make -C build.assets release-<arch>` (buildbox CentOS 7 => glibc large) ;
-#   - les archives macOS amd64 / arm64 (non signées) ;
 #   - l'archive du client Windows (tsh.exe, tctl.exe, tbot.exe) ;
 #   - l'event handler (archives linux/darwin amd64/arm64) ;
 #   - les images Docker multi-arch teleport, tbot, teleport-operator et
 #     teleport-plugin-event-handler sur GHCR ;
 #   - une GitHub Release avec les archives et les sommes SHA-256 (sur tag).
+#
+# Le client macOS (tsh) est construit et ajouté à la même release par un
+# workflow séparé (build-macos.yml), pour qu'un runner macOS indisponible ne
+# bloque pas ce build.
 
 name: Build Teleport
 
@@ -193,17 +196,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Web UI compilée (buildbox Node) réutilisée par le build macOS : même
-      # source => même SHA dans webassets/oss-sha => pas de rebuild sur macOS.
-      - name: Publier les web assets
-        if: matrix.arch == 'amd64'
-        uses: actions/upload-artifact@v5
-        with:
-          name: webassets
-          path: teleport/webassets/
-          if-no-files-found: error
-          retention-days: 3
-
   # ---------------------------------------------------------------------------
   # Client Windows (tsh.exe, tctl.exe, tbot.exe), cross-compilé (mingw) dans la
   # buildbox Ubuntu officielle via `make -C build.assets release-windows-unsigned`.
@@ -311,100 +303,6 @@ jobs:
         with:
           name: teleport-windows-amd64
           path: dist/*
-          if-no-files-found: error
-          retention-days: 14
-
-  # ---------------------------------------------------------------------------
-  # Binaires macOS (teleport, tctl, tsh, tbot, fdpass-teleport) via la cible
-  # upstream `make release-darwin-unsigned`, sur runners macOS natifs.
-  # Non signés / non notarisés (pas de certificat Apple). libfido2 est
-  # compilée en statique comme upstream (make build-fido2).
-  # ---------------------------------------------------------------------------
-  build-macos:
-    name: Binaires darwin-${{ matrix.arch }}
-    needs: [prepare, build-linux]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: amd64
-            runner: macos-15-intel
-    steps:
-      - name: Checkout Teleport ${{ needs.prepare.outputs.tag }}
-        uses: actions/checkout@v5
-        with:
-          repository: ${{ env.UPSTREAM_REPO }}
-          ref: ${{ needs.prepare.outputs.tag }}
-          path: teleport
-          fetch-depth: 1
-          persist-credentials: false
-          submodules: false
-
-      - name: Récupérer les web assets (build Linux)
-        uses: actions/download-artifact@v6
-        with:
-          name: webassets
-          path: teleport/webassets
-
-      - name: Installer Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: teleport/go.mod
-          cache: false
-
-      - name: Outils (cmake, pkg-config, Rust)
-        working-directory: teleport
-        run: |
-          set -euo pipefail
-          command -v cmake >/dev/null || brew install cmake
-          command -v pkg-config >/dev/null || brew install pkgconf
-          # Installe la toolchain épinglée par rust-toolchain.toml.
-          # (rustup >= 1.28 ; `rustup show` pour les versions antérieures)
-          rustup toolchain install || rustup show
-          rustup show active-toolchain
-          cargo --version
-
-      - name: libfido2 statique (make build-fido2)
-        working-directory: teleport
-        run: |
-          set -euo pipefail
-          make build-fido2 ARCH=${{ matrix.arch }}
-          echo "PKG_CONFIG_PATH=$(make --no-print-directory print-fido2-pkg-path)" >> "$GITHUB_ENV"
-
-      - name: Build (make release-darwin-unsigned)
-        working-directory: teleport
-        run: |
-          set -euo pipefail
-          export GOCACHE="${RUNNER_TEMP}/gocache"
-          make release-darwin-unsigned OS=darwin ARCH=${{ matrix.arch }} FIDO2=static PIV=yes
-          ls -la build/artifacts
-
-      - name: Licence AGPLv3 dans l'archive + sommes de contrôle
-        working-directory: teleport/build/artifacts
-        run: |
-          set -euo pipefail
-          for f in *.tar.gz; do
-            tmp="$(mktemp -d)"
-            tar -xzf "$f" -C "$tmp"
-            rm -f "$tmp"/teleport/LICENSE-community
-            cp "${GITHUB_WORKSPACE}/teleport/LICENSE" "$tmp/teleport/LICENSE"
-            # tar BSD (macOS) : pas de --sort, on fixe juste propriétaire/groupe.
-            tar -C "$tmp" --uid 0 --gid 0 -cf - teleport | gzip -n > "$f"
-            rm -rf "$tmp"
-            echo "$f :"; tar -tzf "$f"
-            shasum -a 256 "$f" > "$f.sha256"
-          done
-          cat ./*.sha256
-
-      - name: Publier les artefacts du job
-        uses: actions/upload-artifact@v5
-        with:
-          name: teleport-darwin-${{ matrix.arch }}
-          path: teleport/build/artifacts/*
           if-no-files-found: error
           retention-days: 14
 
@@ -696,7 +594,7 @@ jobs:
   # ---------------------------------------------------------------------------
   release:
     name: GitHub Release
-    needs: [prepare, build-linux, build-windows, build-macos, docker, operator, event-handler]
+    needs: [prepare, build-linux, build-windows, docker, operator, event-handler]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:

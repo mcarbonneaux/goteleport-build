@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Client macOS de Teleport : tsh uniquement (arm64, amd64, universal).
+#
+# Workflow séparé de build-teleport.yml : les runners macOS sont parfois
+# indisponibles, et leur échec ne doit pas bloquer le build principal.
+# Sur tag, les archives sont ajoutées à la GitHub Release du même tag (créée
+# si elle n'existe pas encore ; build-teleport.yml la complète ensuite).
+#
+# tsh contient du code Objective-C lié aux frameworks Apple (Foundation,
+# Security…) : il faut le SDK macOS, donc un runner macOS. Un seul runner
+# arm64 suffit : Go/clang et cargo y compilent aussi pour amd64.
+# Binaires non signés / non notarisés (pas de certificat Apple).
+
+name: Build tsh macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      teleport_tag:
+        description: "Tag upstream gravitational/teleport à construire (ex: v18.11.10)"
+        required: true
+        type: string
+      upload_to_release:
+        description: "Ajouter les archives à la release de ce tag dans ce dépôt (si elle existe)"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-${{ github.ref }}-${{ inputs.teleport_tag }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: gravitational/teleport
+
+jobs:
+  build:
+    name: tsh macOS
+    runs-on: macos-latest
+    timeout-minutes: 90
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Déterminer le tag à construire
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.teleport_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag invalide '$tag' (attendu vX.Y.Z[-suffixe])"
+            exit 1
+          fi
+          prerelease=false
+          [[ "$tag" == *-* ]] && prerelease=true
+          { echo "tag=${tag}"; echo "prerelease=${prerelease}"; } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Teleport ${{ steps.meta.outputs.tag }}
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ steps.meta.outputs.tag }}
+          path: teleport
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+
+      - name: Installer Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: teleport/go.mod
+          cache: false
+
+      - name: Outils (cmake, pkg-config, Rust)
+        working-directory: teleport
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null || brew install cmake
+          command -v pkg-config >/dev/null || brew install pkgconf
+          # Toolchain épinglée par rust-toolchain.toml (rustup >= 1.28, sinon
+          # `rustup show`), plus les deux cibles macOS (décodeur RDP de tsh).
+          rustup toolchain install || rustup show
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo --version
+
+      - name: Build tsh (arm64 et amd64)
+        working-directory: teleport
+        run: |
+          set -euo pipefail
+          export GOCACHE="${RUNNER_TEMP}/gocache"
+          for arch in arm64 amd64; do
+            echo "::group::darwin/${arch}"
+            # libfido2 statique (clés de sécurité matérielles), comme upstream.
+            make build-fido2 ARCH="$arch"
+            pkgdir="$(make --no-print-directory print-fido2-pkg-path ARCH="$arch")"
+            PKG_CONFIG_PATH="$pkgdir" make build/tsh \
+              OS=darwin ARCH="$arch" FIDO2=static PIV=yes BUILDDIR="build/darwin-${arch}"
+            file "build/darwin-${arch}/tsh"
+            echo "::endgroup::"
+          done
+          mkdir -p build/darwin-universal
+          lipo -create -output build/darwin-universal/tsh \
+            build/darwin-arm64/tsh build/darwin-amd64/tsh
+          file build/darwin-universal/tsh
+
+      - name: Archives
+        working-directory: teleport
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          for arch in arm64 amd64 universal; do
+            tmp="$(mktemp -d)"
+            mkdir "$tmp/teleport"
+            cp "build/darwin-${arch}/tsh" README.md CHANGELOG.md LICENSE "$tmp/teleport/"
+            echo "$TAG" > "$tmp/teleport/VERSION"
+            archive="tsh-${TAG}-darwin-${arch}-bin.tar.gz"
+            tar -C "$tmp" --uid 0 --gid 0 -cf - teleport | gzip -n > "${GITHUB_WORKSPACE}/dist/${archive}"
+            rm -rf "$tmp"
+            (cd "${GITHUB_WORKSPACE}/dist" && shasum -a 256 "$archive" > "$archive.sha256")
+          done
+          cat "${GITHUB_WORKSPACE}"/dist/*.sha256
+
+      - name: Publier les artefacts du job
+        uses: actions/upload-artifact@v5
+        with:
+          name: tsh-darwin
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Ajout à la GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') || inputs.upload_to_release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Récupérer les archives
+        uses: actions/download-artifact@v6
+        with:
+          name: tsh-darwin
+          path: dist
+
+      - name: Vérifier que le tag existe dans ce dépôt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Le tag ${TAG} n'existe pas dans ${GITHUB_REPOSITORY} : impossible d'y attacher une release"
+            exit 1
+          fi
+
+      # Crée la release si build-teleport.yml ne l'a pas encore fait ; sinon
+      # ajoute seulement les fichiers (nom et description gérés par
+      # build-teleport.yml).
+      - name: Ajouter les archives à la release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: Teleport ${{ needs.build.outputs.tag }}
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+          fail_on_unmatched_files: true
